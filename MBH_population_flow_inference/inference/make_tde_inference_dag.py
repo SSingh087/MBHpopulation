@@ -15,7 +15,7 @@ if a.scenario:
     FR = f"{DATA}/scenarios/{a.scenario}"; import numpy as _np; _c = _np.load(f"{DATA}/scenarios/counts_check/{a.scenario}.npz"); MU = {"ZTF": float(_c["N_ZTF"].mean()), "LSST": float(_c["N_LSST"].mean())}; print("mu", MU)
 tag = f"tde_fid_mu_seed{a.seed}" + (f"_{a.scenario}" if a.scenario else ""); dd = f"{DATA}/dag/{tag}"; run = f"{DATA}/inference_runs/{tag}"; logs = f"{DATA}/logs/{tag}"; mk = f"{DATA}/simulations/inference_mocks"
 for d in (dd, run, logs, mk): os.makedirs(d, exist_ok=True)
-mock = lambda sv: f"{mk}/tde_{sv}_fid_mu_seed{a.seed}.npz"
+mock = lambda sv: f"{mk}/tde_{sv}_fid_mu_seed{a.seed}" + (f"_{a.scenario}" if a.scenario else "") + ".npz"   # per-scenario file (a shared name let the four DAGs overwrite each other)
 dev = "cuda" if a.gpu else "cpu"
 MEM = {"ZTF": "16GB", "LSST": "40GB"}      # LSST kernel matrix ~18k x 76,800 float32 = 5.5 GB, plus the flow pass and nessai
 def sub(name, script, args, mem="16GB", cpus=None, gpu_mem=None):

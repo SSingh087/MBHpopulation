@@ -40,7 +40,7 @@ def lam_scaled(l, dev): return LamScaler().forward(torch.tensor(np.asarray(l, dt
 class EMRISF:
     def __init__(self, device="cuda", threshold=20.0, df=2, resid_file=None):
         self.dev = dev = torch.device(device); self.thr, self.df = threshold, df
-        self.flow, self.xt, _ = load_flow(f"{DATA}/models/flow_emri_best/best.pt", dev)
+        self.flow, self.xt, _ = load_flow(f"{os.environ.get('EMRI_FLOW_ROOT', DATA)}/models/flow_emri_best/best.pt", dev)
         self.LO, self.HI, self.STD, self.EPS = self.xt.lo.to(dev), self.xt.hi.to(dev), self.xt.std.to(dev), self.xt.EPS
         e = torch.load(f"{DATA}/models/detectability/p0e0_emulator/model.pt", map_location=dev, weights_only=False)
         layers, i = [], 5

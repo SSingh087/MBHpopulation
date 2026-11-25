@@ -13,11 +13,14 @@ from nessai.model import Model
 from nessai.flowsampler import FlowSampler
 
 ap = argparse.ArgumentParser(); ap.add_argument("--mock", nargs="+", required=True, help="one or more mock catalogues (one per survey); the likelihood is the product over them"); ap.add_argument("--out", required=True); ap.add_argument("--nlive", type=int, default=1000)
-ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu"); ap.add_argument("--seed", type=int, default=1); ap.add_argument("--threads", type=int, default=4, help="torch/CPU threads"); ap.add_argument("--max_iter", type=int, default=None, help="stop after this many nested-sampling iterations (benchmark runs)"); ap.add_argument("--refine", type=int, default=2); ap.add_argument("--no_resume", action="store_true")
+ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu"); ap.add_argument("--seed", type=int, default=1); ap.add_argument("--threads", type=int, default=4, help="torch/CPU threads"); ap.add_argument("--max_iter", type=int, default=None, help="stop after this many nested-sampling iterations (benchmark runs)"); ap.add_argument("--refine", type=int, default=2); ap.add_argument("--no_resume", action="store_true"); ap.add_argument("--covtab", default=None, help="mock name whose covtab/<name>_*.npz hold the position-dependent covariance table: use the position-dependent kernel")
+ap.add_argument("--pdet", default=None, choices=[None, "true", "obs"], help="use the event-specific detection probability Pdet(x|nuisances) from pdtab/<covtab mock>_*.npz (true or observed nuisances)")
 ap.add_argument("--flow_device", default=None, help="device of nessai's own proposal flow (default cpu)")
 a = ap.parse_args()
 Ms = [np.load(f, allow_pickle=True) for f in a.mock]; surveys = [str(M["survey"]) for M in Ms]; M = Ms[0]
-likes = [TDELikelihood(TDEPopulation(sv, a.device, refine=a.refine), m["obs"], m["cov"]) for sv, m in zip(surveys, Ms)]
+def _tab(name):
+    import glob; Z = [np.load(f) for f in sorted(glob.glob(f"{DATA}/covtab/{name}_*.npz"))]; return tuple(np.concatenate([z[k] for z in Z]) for k in ("sm", "sz", "rho"))
+likes = [TDELikelihood(TDEPopulation(sv, a.device, refine=a.refine), m["obs"], m["cov"], covtab=_tab(a.covtab) if a.covtab else None, pdet=(np.concatenate([np.load(f)["pd_" + a.pdet] for f in sorted(__import__("glob").glob(f"{DATA}/pdtab/{a.covtab}_*.npz"))]) if a.pdet else None)) for sv, m in zip(surveys, Ms)]
 class _Joint:
     n = sum(l.n for l in likes)
     def loglike_batch(self, lams): return sum(l.loglike_batch(lams) for l in likes)

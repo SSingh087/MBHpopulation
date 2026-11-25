@@ -28,6 +28,13 @@ def lam_array(lam):
     return np.array([lam[k] for k in LAMBDA_NAMES], dtype=np.float32)
 
 
+def taper(lgM, z, zmax, wl=0.4, wz=0.1):
+    """smooth edge fall-off inside the (lgM, ln z) box: 0 at the edge, 1 beyond wl dex (lgM in [4,7]) / wz of the ln z range; smoothstep. Diagnostic (TDE_TAPER=1 in the likelihood, --taper in the mock)."""
+    ss = lambda t: (lambda u: u * u * (3 - 2 * u))(np.clip(t, 0, 1))
+    u = (np.log(np.asarray(z, float)) - np.log(1e-3)) / (np.log(zmax) - np.log(1e-3)); lg = np.asarray(lgM, float)
+    return ss((lg - 4) / wl) * ss((7 - lg) / wl) * ss(u / wz) * ss((1 - u) / wz)
+
+
 class TDEPopulation:
     """flow density p(lgM,z|Lambda) and detection map P(lgM,z) on the fixed integration grid."""
     def __init__(self, survey, device="cpu", soft=True, refine=2):
@@ -43,6 +50,8 @@ class TDEPopulation:
         self.W = (np.diff(lgf)[:, None] * (Gz * np.diff(zlf)[None, :])).reshape(-1)
         self.lgM, self.z = Gl.reshape(-1), Gz.reshape(-1)
         self.P = np.clip(f(np.stack([Gl.reshape(-1), np.log(Gz.reshape(-1))], 1)), 0, 1)
+        if os.environ.get("TDE_TAPER") == "1": self.P = self.P * taper(self.lgM, self.z, zmax)
+        if os.environ.get("TDE_NOSEL") == "1": self.P = np.ones_like(self.P)   # diagnostic: selection function = 1 (pair with make_tde_mock.py --no_selection)
         self.pts = torch.tensor(np.stack([self.lgM, self.z], 1), dtype=torch.float32, device=self.dev)
         self.WP = torch.tensor(self.W * self.P, dtype=torch.float64, device=self.dev)
         self.scaler = LamScaler()
@@ -97,12 +106,45 @@ class ErrorFlow:
             y = self.flow.sample(x).cpu().numpy().astype(np.float64) * self.ys + self.ym; out.append(self.decode(y))
         return np.concatenate(out)
 
+    @torch.no_grad()
+    def mean_cov(self, d, K=32, chunk=2000):
+        """deterministic covariance: average the encoded targets (log sigma, Cholesky entries) over K samples of the error flow, then decode (removes the flow's conditional sampling scatter)"""
+        c = self.context(d); out = []
+        for s in range(0, len(c), chunk):
+            x = torch.tensor((c[s:s + chunk] - self.cm) / self.cs, dtype=torch.float32, device=self.dev)
+            y = torch.stack([self.flow.sample(x) for _ in range(K)], 0).mean(0).cpu().numpy().astype(np.float64) * self.ys + self.ym; out.append(self.decode(y))
+        return np.concatenate(out)
+
+
+def interp_matrix(xc, xf):
+    """linear-interpolation matrix (len(xf), len(xc)) from the coarse axis xc to the fine axis xf"""
+    A = np.zeros((len(xf), len(xc))); j = np.clip(np.searchsorted(xc, xf) - 1, 0, len(xc) - 2); t = np.clip((xf - xc[j]) / (xc[j + 1] - xc[j]), 0, 1)
+    A[np.arange(len(xf)), j] = 1 - t; A[np.arange(len(xf)), j + 1] = t; return A
+
+
+def trunc_norm(cov, mg, zg, box, nq=48):
+    """Z_i(x) = P(noise lands inside the box | true source at x), noise ~ N(0, cov_i) in (lgM, z).  cov (n,2,2) torch (device), mg (nm,) and zg (nz,) source positions, box=(m_lo,m_hi,z_lo,z_hi).
+    1-D Gauss-Legendre over the lgM noise (in units of sigma_lgM) times the conditional z normal CDF.  returns (n, nm, nz)"""
+    from torch.special import ndtr
+    dev = cov.device; dt = cov.dtype; m_lo, m_hi, z_lo, z_hi = box
+    s1 = cov[:, 0, 0].sqrt(); s2 = cov[:, 1, 1].sqrt(); rho = (cov[:, 0, 1] / (s1 * s2)).clamp(-0.999, 0.999); sc = s2 * (1 - rho ** 2).sqrt()
+    t, w = np.polynomial.legendre.leggauss(nq); t = torch.tensor(t, dtype=dt, device=dev); w = torch.tensor(w, dtype=dt, device=dev)
+    m = torch.tensor(mg, dtype=dt, device=dev); z0 = torch.tensor(zg, dtype=dt, device=dev)
+    a = ((m_lo - m)[None] / s1[:, None]).clamp(min=-8.0); b = ((m_hi - m)[None] / s1[:, None]).clamp(max=8.0); b = torch.maximum(b, a)       # (n, nm)
+    u = 0.5 * (b + a)[..., None] + 0.5 * (b - a)[..., None] * t                                                                          # (n, nm, nq)
+    phi = torch.exp(-0.5 * u ** 2) / np.sqrt(2 * np.pi)
+    arg_c = z0[None, None, :, None] + (rho * s2)[:, None, None, None] * u[:, :, None, :]                                                # conditional mean of z  (n, nm, nz, nq)
+    P = ndtr((z_hi - arg_c) / sc[:, None, None, None]) - ndtr((z_lo - arg_c) / sc[:, None, None, None])
+    return (0.5 * (b - a)[:, :, None] * ((w * phi)[:, :, None, :] * P).sum(-1))
+
 
 class TDELikelihood:
     """ln L(Lambda) for a catalogue obs (n,2)=(lgM_hat, z_hat), cov (n,2,2) in the same order.  Kernels precomputed once (float32 on the device)."""
-    def __init__(self, pop, obs, cov, min_sigma_cells=0.5):
+    def __init__(self, pop, obs, cov, min_sigma_cells=0.5, box=None, covtab=None, pdet=None):
         self.pop = pop; dev = pop.dev; n = len(obs)
         dl = np.diff(np.unique(pop.lgM))[0]; zr = np.exp(np.diff(np.log(np.unique(pop.z)))[0]) - 1.0     # grid spacing in lgM and relative in z
+        if covtab is not None:
+            self._init_het(pop, obs, covtab, min_sigma_cells, pdet); return
         cov = cov.copy()
         # kernels thinner than min_sigma_cells grid cells (in ANY direction, including a near-degenerate correlated ridge) would alias on the grid: floor the eigenvalues of the
         # covariance in units of the local cell size (dl in lgM, zr*z in z)
@@ -114,18 +156,51 @@ class TDELikelihood:
         gl = torch.tensor(pop.lgM, dtype=torch.float32, device=dev); gz = torch.tensor(pop.z, dtype=torch.float32, device=dev); W = torch.tensor(pop.W, dtype=torch.float32, device=dev)
         t32 = lambda v: torch.tensor(v, dtype=torch.float32, device=dev)[:, None]
         self.K = torch.empty((n, ng), dtype=torch.float32, device=dev); self.mass_in_grid = np.empty(n)
+        if box is not None:
+            mg = np.linspace(box[0], box[1], 31); zgc = np.exp(np.linspace(np.log(box[2]), np.log(box[3]), 25))
+            Il = torch.tensor(interp_matrix(mg, np.unique(pop.lgM)), dtype=torch.float32, device=dev); Iz = torch.tensor(interp_matrix(np.log(zgc), np.log(np.unique(pop.z))), dtype=torch.float32, device=dev)
         for s in range(0, n, 500):
             e = slice(s, min(s + 500, n)); dx = gl[None] - t32(obs[e, 0]); dz = gz[None] - t32(obs[e, 1])
             q = t32(inv[e, 0, 0]) * dx * dx + 2 * t32(inv[e, 0, 1]) * dx * dz + t32(inv[e, 1, 1]) * dz * dz
             self.K[e] = torch.exp(-0.5 * q) / (2 * np.pi * t32(np.sqrt(det[e])))
+            if box is not None:      # truncation-aware: divide by Z_i(x) = P(the observed value can land inside the box | source at x), interpolated from a coarse source grid
+                Zc = trunc_norm(torch.tensor(cov[e], dtype=torch.float32, device=dev), mg, zgc, box).clamp_min(1e-3)
+                Zf = torch.einsum("fi,nij,gj->nfg", Il, Zc, Iz).reshape(Zc.shape[0], -1); self.K[e] /= Zf.clamp_min(1e-3)
             self.mass_in_grid[e] = (self.K[e] @ W).cpu().numpy()          # fraction of each kernel inside the grid (diagnostic; <1 near the edges)
         self.n = n
+
+
+    def _init_het(self, pop, obs, covtab, floor, pdet=None):
+        """kernel K_i(g) = N(obs_i; g, C_i(g)): the covariance is evaluated at the SOURCE cell g (interpolated from the coarse table in log sigma / rho), as in the generating process"""
+        dev = pop.dev; n = len(obs); sm, sz, rho = covtab; zmax = float(pop.z.max()) if False else ZMAX[pop.survey]
+        dl = np.diff(np.unique(pop.lgM))[0]; zr = np.exp(np.diff(np.log(np.unique(pop.z)))[0]) - 1.0
+        mg = np.linspace(4, 7, sm.shape[1]); zgc = np.exp(np.linspace(np.log(1e-3), np.log(zmax), sm.shape[2]))
+        Il = torch.tensor(interp_matrix(mg, np.unique(pop.lgM)), dtype=torch.float32, device=dev); Iz = torch.tensor(interp_matrix(np.log(zgc), np.log(np.unique(pop.z))), dtype=torch.float32, device=dev)
+        gl = torch.tensor(pop.lgM, dtype=torch.float32, device=dev); gz = torch.tensor(pop.z, dtype=torch.float32, device=dev); W = torch.tensor(pop.W, dtype=torch.float32, device=dev); ng = len(gl)
+        t32 = lambda v: torch.tensor(v, dtype=torch.float32, device=dev)[:, None]
+        self.pdet = pdet is not None; self.Wg = torch.tensor(pop.W, dtype=torch.float64, device=dev)
+        if pdet is not None:
+            Ip = torch.tensor(interp_matrix(np.linspace(4, 7, pdet.shape[1]), np.unique(pop.lgM)), dtype=torch.float32, device=dev); Iq = torch.tensor(interp_matrix(np.log(np.exp(np.linspace(np.log(1e-3), np.log(ZMAX[pop.survey]), pdet.shape[2]))), np.log(np.unique(pop.z))), dtype=torch.float32, device=dev)
+        self.K = torch.empty((n, ng), dtype=torch.float32, device=dev); self.mass_in_grid = np.empty(n); self.n_floored = 0; self.n = n
+        evt = torch.tensor(taper(gl.cpu().numpy(), gz.cpu().numpy(), ZMAX[pop.survey]), dtype=torch.float32, device=dev) if os.environ.get("TDE_EVTAPER") == "1" else None   # diagnostic: taper each EVENT's kernel (its posterior over true lgM, z) at the box edge; population weights untouched
+        for s in range(0, n, 250):
+            e = slice(s, min(s + 250, n)); itp = lambda a: torch.einsum("fi,nij,gj->nfg", Il, t32_3(a[e]), Iz).reshape(len(a[e]), -1)
+            t32_3 = lambda a: torch.tensor(a, dtype=torch.float32, device=dev)
+            Sm = torch.exp(itp(np.log(sm))).clamp_min(floor * dl); Sz = torch.exp(itp(np.log(sz))).clamp_min(floor * zr * gz[None]); R = itp(rho).clamp(-0.99, 0.99)
+            dx = (gl[None] - t32(obs[e, 0])) / Sm; dz = (gz[None] - t32(obs[e, 1])) / Sz
+            q = (dx * dx - 2 * R * dx * dz + dz * dz) / (1 - R * R)
+            self.K[e] = torch.exp(-0.5 * q) / (2 * np.pi * Sm * Sz * torch.sqrt(1 - R * R)); self.mass_in_grid[e] = (self.K[e] @ W).cpu().numpy()
+            if pdet is not None:      # event-specific detection probability Pdet(x | this event's nuisances) replaces the nuisance-averaged P(x) in the numerator
+                self.K[e] *= torch.einsum("fi,nij,gj->nfg", Ip, torch.tensor(pdet[e], dtype=torch.float32, device=dev), Iq).reshape(len(pdet[e]), -1).clamp(0, 1)
+
+        if evt is not None: self.K *= evt[None]
 
     @torch.no_grad()
     def loglike_batch(self, lams, block=2):
         out = []
         for s in range(0, len(lams), block):
-            w = torch.exp(self.pop.logp_batch(lams[s:s + block])) * self.pop.WP[None]; alpha = w.sum(1)
+            pw = torch.exp(self.pop.logp_batch(lams[s:s + block])); w = pw * self.pop.WP[None]; alpha = w.sum(1)
+            if getattr(self, "pdet", False): w = pw * self.Wg[None]          # P(x) already inside K as Pdet(x | event nuisances)
             num = (self.K @ w.float().T).double()                                   # (n_events, B)
             out.append((torch.log(num.clamp_min(1e-300)) - torch.log(alpha)[None]).sum(0))
         return torch.cat(out).cpu().numpy()
