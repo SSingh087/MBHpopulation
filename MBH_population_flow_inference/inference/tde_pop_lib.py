@@ -210,3 +210,46 @@ class TDELikelihood:
         w = self.pop.weights(lam); alpha = w.sum()
         num = (self.K @ w.float()).double()
         return (torch.log(num.clamp_min(1e-300)) - torch.log(alpha)).sum().item(), alpha.item()
+
+
+def pmarg_kernel(pop, M, S, seed, cgC=(21, 21), pg=(41, 121), Kf=8, dev=None):
+    """x-only nuisance-marginalised kernel, nuisances from the PRIOR (the exact likelihood of xhat alone; nuhat is not used):
+         K_i(g) = 1/S sum_s p_det(g, nu_s, ctx_i) N2(xhat_i; g, Cxx(g, nu_s, ctx_i)),   (nu_s, alpha_s, beta_s) ~ prior,
+       Cxx on a cgC (lgM, ln z) grid with Kf error-flow samples (smooth in g), p_det on a finer pg grid (cheap, steep in z); both interpolated to the likelihood grid."""
+    from tde_classifier import TDEClassifier
+    ev_ = lambda k, d: tuple(int(t) for t in os.environ[k].replace(":", ",").split(",")) if os.environ.get(k) else d       # diagnostic overrides: PMARG_CG (Cxx grid), PMARG_PG (p_det grid), PMARG_KF (flow samples)
+    cgC = ev_("PMARG_CG", cgC); pg = ev_("PMARG_PG", pg); Kf = ev_("PMARG_KF", (Kf,))[0]
+    dev = dev or pop.dev; sv = pop.survey; zmax = ZMAX[sv]; keys = [str(k) for k in M["ctx_keys"]]; ctx = M["ctx"]; n = len(ctx)
+    ef = ErrorFlow(sv, dev); clf = TDEClassifier(sv, dev); rng = np.random.default_rng([98, seed]); ren = dict(ra="ra_rad", dec="dec_rad", t0="t0_mjd_transient")
+    gl = torch.tensor(pop.lgM, dtype=torch.float32, device=dev); gz = torch.tensor(pop.z, dtype=torch.float32, device=dev); ng = len(gl)
+    dl = float(np.diff(np.unique(pop.lgM))[0]); zr = float(np.exp(np.diff(np.log(np.unique(pop.z)))[0]) - 1); ul, uz = np.unique(pop.lgM), np.log(np.unique(pop.z))
+    def grid(nl, nz):
+        mg = np.linspace(4, 7, nl); zg = np.exp(np.linspace(np.log(1e-3), np.log(zmax), nz)); G = [v.reshape(-1) for v in np.meshgrid(mg, zg, indexing="ij")]
+        return G, torch.tensor(interp_matrix(mg, ul), dtype=torch.float32, device=dev), torch.tensor(interp_matrix(np.log(zg), uz), dtype=torch.float32, device=dev)
+    (Cm, Cz), CIl, CIz = grid(*cgC); (Pm, Pz), PIl, PIz = grid(*pg); ncC, ncP = len(Cm), len(Pm)
+    hat7 = M["hat7"]; K = torch.empty((n, ng), dtype=torch.float32, device=dev); E = max(1, int(4e7 // (S * ng)))
+    for s0 in range(0, n, E):
+        e = np.arange(s0, min(s0 + E, n)); ne = len(e)
+        val = dict(eta=10 ** rng.uniform(-3, -1, (ne, S)), tvisc=10 ** rng.uniform(0, np.log10(30.), (ne, S)), bb=rng.uniform(0, 2, (ne, S)), rph0=10 ** rng.uniform(-4, 4, (ne, S)),
+                   lphoto=rng.uniform(0, 2, (ne, S)), alpha=np.exp(rng.uniform(np.log(.01), np.log(.1), (ne, S))), beta=rng.uniform(1.001, 30, (ne, S)))
+        def ctxs(Gm, Gz, nc):
+            rep = lambda v: np.repeat(v.reshape(ne, S, 1), nc, 2).reshape(-1); d = dict(lgM=np.tile(Gm, ne * S), z=np.tile(Gz, ne * S))
+            for k in keys: d[k] = rep(val[k]) if k in val else rep(np.repeat(ctx[e, keys.index(k)][:, None], S, 1))
+            return d
+        d = ctxs(Cm, Cz, ncC); C = ef.mean_cov(d, K=Kf, chunk=int(os.environ.get("PMARG_CHUNK", 50000))).reshape(ne, S, *cgC, 7, 7)
+        szc, smc = np.sqrt(C[..., 0, 0]), np.sqrt(C[..., 1, 1]); FC = torch.tensor(np.stack([np.log(szc), np.log(smc), np.clip(C[..., 0, 1] / (szc * smc), -.99, .99)]), dtype=torch.float32, device=dev)
+        lsz, lsm, rho = torch.einsum("fi,kesij,gj->kesfg", CIl, FC, CIz).reshape(3, ne, S, ng)
+        d = ctxs(Pm, Pz, ncP); ev = {ren.get(k, k): v for k, v in d.items() if k not in ("lgM", "z")}; ev["lgMBH"] = d["lgM"]; ev["z_gal"] = d["z"]
+        pr = np.concatenate([clf.prob({k: v[i:i + 2000000] for k, v in ev.items()}) for i in range(0, len(ev['lgMBH']), 2000000)]); p = torch.tensor(pr.reshape(ne, S, *pg), dtype=torch.float32, device=dev); pp = torch.einsum("fi,esij,gj->esfg", PIl, p, PIz).reshape(ne, S, ng)
+        sz = torch.maximum(torch.exp(lsz), 0.5 * zr * gz[None, None]); sm = torch.exp(lsm).clamp_min(0.5 * dl); rho = rho.clamp(-.99, .99)
+        zo = torch.tensor(hat7[e, 0], dtype=torch.float32, device=dev)[:, None, None]; mo = torch.tensor(hat7[e, 1], dtype=torch.float32, device=dev)[:, None, None]
+        dz = (zo - gz[None, None]) / sz; dm = (mo - (gl[None, None] - 6)) / sm; q = (dz * dz - 2 * rho * dz * dm + dm * dm) / (1 - rho * rho)
+        lt = torch.log(pp.clamp(1e-30, 1)) - 0.5 * q - torch.log(2 * np.pi * sz * sm * torch.sqrt(1 - rho * rho))
+        lk = torch.logsumexp(lt, 1); K[e] = torch.exp(lk - lk.max(1, keepdim=True).values)
+    return K
+
+
+class KernelLikelihood(TDELikelihood):
+    """likelihood from a precomputed kernel matrix K (n_events, n_grid) that already contains the detection probability p_det(g, nu) (nuisance-marginalised kernel)"""
+    def __init__(self, pop, K):
+        self.pop = pop; self.K = K; self.n = len(K); self.pdet = True; self.Wg = torch.tensor(pop.W, dtype=torch.float64, device=pop.dev)

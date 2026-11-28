@@ -9,6 +9,7 @@ import sys, glob, os, json
 import numpy as np, matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
 from scipy import stats
 D = "/data/wiay/postgrads/shashwat/EMRI_TDE_flow_inference"; OUT = f"{D}/plots/pp_summary"; os.makedirs(OUT, exist_ok=True)
+import re
 PAPER = "/home/2673888s/EMRI_TDE_flow_inference/paper/figs" if "--paper" in sys.argv else None
 PAR = ["A", "B", "scatter", "logM0", "delta", "theta"]; PL = [r"$A$", r"$B$", r"$\sigma_\mathrm{scatter}$", r"$\log M_0$", r"$\delta$", r"$\theta$"]
 # (group, label, prefix, tag)
@@ -16,7 +17,7 @@ TESTS = [
     ("EMRI", "EMRI, ~10 events", "emri", "ppe"),
     ("LSST", "LSST: baseline", "tde_LSST", "ppu"),
     ("LSST", "LSST: true covariance (oracle)", "tde_LSST", "lO"),
-    ("LSST", "LSST: table with marginalised nuisances", "tde_LSST", "lM"),
+    ("LSST", "LSST: NEW nuisance-marginalised kernel (p_det inside)", "tde_LSST", "pmz"),
     ("ZTF", "ZTF: baseline (table kernel, observed nuisances)", "tde_ZTF", "ppz"),
     ("ZTF", "ZTF: selection function = 1", "tde_ZTF", "ppn"),
     ("ZTF", "ZTF: smooth taper at the box edge", "tde_ZTF", "ppt"),
@@ -24,6 +25,7 @@ TESTS = [
     ("ZTF", "ZTF: true covariance (oracle)", "tde_ZTF", "ladO"),
     ("ZTF", "ZTF: table with true nuisances", "tde_ZTF", "ppn2"),
     ("ZTF", "ZTF: table with marginalised nuisances", "tde_ZTF", "ppm"),
+    ("ZTF", "ZTF: NEW nuisance-marginalised kernel (p_det inside)", "tde_ZTF", "pmz"),
 ]
 R = []
 for g, lab, pre, tag in TESTS:
@@ -58,6 +60,21 @@ axs[0].legend(fontsize=7, loc="upper left", ncol=2)
 for a in axs[::nc]: a.set_ylabel("fraction of universes", fontsize=8)
 for a in axs[max(nr - nc, 0):nr]: a.set_xlabel("posterior quantile of the truth", fontsize=8)
 fig.suptitle("P-P curves: on the diagonal / inside the grey band = calibrated; above or below = biased", fontsize=10); fig.tight_layout(); fig.savefig(f"{OUT}/fig_pp_curves.png", dpi=150); fig.savefig(f"{OUT}/fig_pp_curves.pdf")
+
+# ---------------------------------------------------------------- one P-P figure per channel (EMRI / ZTF / LSST): every test of the channel, in the order they were made
+for g in ("EMRI", "ZTF", "LSST"):
+    Rg = [r for r in R if r["group"] == g]
+    if not Rg: continue
+    m = len(Rg); nc2 = min(m, 4); nr2 = int(np.ceil(m / nc2)); fig, axs = plt.subplots(nr2, nc2, figsize=(3.5 * nc2, 3.4 * nr2), sharex=True, sharey=True, squeeze=False); axs = axs.ravel()
+    for a, r in zip(axs, Rg):
+        n = r["n"]; a.fill_between(u, stats.binom.ppf(.025, n, u) / n, stats.binom.ppf(.975, n, u) / n, color="0.88"); a.plot([0, 1], [0, 1], "k:", lw=.8)
+        for k in range(6): q = np.sort(r["Q"][:, k]); a.step(np.r_[0, q, 1], np.r_[0, np.arange(1, n + 1) / n, 1], where="post", color=cols[k], lw=1.4, label=PL[k] + (" •" if r["p"][k] < 0.01 else ""))
+        a.set_title(r["label"] + f"  [{n} univ.]", fontsize=8, color="darkgreen" if "NEW" in r["label"] else "k"); a.set_xlim(0, 1); a.set_ylim(0, 1); a.legend(fontsize=6, loc="upper left", ncol=2, title="• = KS p<0.01", title_fontsize=6)
+    for a in axs[m:]: a.axis("off")
+    for a in axs[::nc2]: a.set_ylabel("fraction of universes", fontsize=8)
+    for a in axs[-nc2:]: a.set_xlabel("posterior quantile of the truth", fontsize=8)
+    fig.suptitle(f"{g}: P-P curves, before and after the changes (grey band = calibrated)", fontsize=10); fig.tight_layout(); fig.savefig(f"{OUT}/fig_pp_{g}.png", dpi=150); fig.savefig(f"{OUT}/fig_pp_{g}.pdf")
+    if PAPER: os.system(f"cp {OUT}/fig_pp_{g}.pdf {PAPER}/")
 if PAPER:
     os.makedirs(PAPER, exist_ok=True)
     for f in ("fig_pp_pull_summary.pdf", "fig_pp_curves.pdf"): os.system(f"cp {OUT}/{f} {PAPER}/{f}")
