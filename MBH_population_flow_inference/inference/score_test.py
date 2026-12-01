@@ -18,7 +18,7 @@ from tde_pop_lib import *
 from tde_classifier import TDEClassifier
 
 ap = argparse.ArgumentParser(); ap.add_argument("survey"); ap.add_argument("mock"); ap.add_argument("out"); ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-ap.add_argument("--variants", default="table_obs,oracle,table_true,exact_true"); ap.add_argument("--npd", default="25,121", help="lgM x z points of the p_det table"); ap.add_argument("--S", type=int, default=16, help="nuisance draws per event (marg)"); ap.add_argument("--Kf", type=int, default=4, help="error-flow samples averaged per covariance (marg)"); ap.add_argument("--seed", type=int, default=1)
+ap.add_argument("--variants", default="table_obs,oracle,table_true,exact_true"); ap.add_argument("--npd", default="25,121", help="lgM x z points of the p_det table"); ap.add_argument("--S", type=int, default=16, help="nuisance draws per event (marg)"); ap.add_argument("--Kf", type=int, default=4, help="error-flow samples averaged per covariance (marg)"); ap.add_argument("--seed", type=int, default=1); ap.add_argument("--Agrid", type=int, default=0, help="if >0: instead of the score points, evaluate per-event ln l on this many A values across the prior (other Lambda at truth)")
 a = ap.parse_args(); sv = a.survey; dev = a.device; t0 = time.time()
 M = np.load(f"{DATA}/simulations/inference_mocks/{a.mock}.npz", allow_pickle=True); obs, cov, cov_true, lam_t = M["obs"], M["cov"], M["cov_true"], M["lam_true"].astype(float)
 keys = list(M["ctx_keys"]); ctx = M["ctx"]; n = len(obs); zmax = ZMAX[sv]
@@ -113,6 +113,8 @@ for k in range(6):
     else: up[k] = min(up[k] + h[k], hi_b[k]); dn[k] = max(dn[k] - h[k], lo_b[k]); dx[k] = up[k] - dn[k]
     pts += [up, dn]
 pts = np.array(pts)
+if a.Agrid > 0:
+    pts = np.repeat(lam_t[None], a.Agrid, 0); pts[:, 0] = np.linspace(lo_b[0], hi_b[0], a.Agrid)
 
 @torch.no_grad()
 def per_event_lnl(L):
@@ -135,6 +137,9 @@ for v in a.variants.split(","):
         tab_t = tab_t if tab_t is not None else covtab_true()
         if v == "exact_true": pd_t = pd_t if pd_t is not None else pdet_true()
         L = TDELikelihood(pop, obs, cov, covtab=tab_t, pdet=pd_t if v == "exact_true" else None)
-    l = per_event_lnl(L); res[f"s_{v}"] = (l[:, 1::2] - l[:, 2::2]) / dx[None]; res[f"lnl_{v}"] = l[:, 0]
+    l = per_event_lnl(L)
+    if a.Agrid > 0:
+        res[f"lnlgrid_{v}"] = l.astype(np.float32); res["Agrid"] = pts[:, 0]; print(f"{v}: A-grid done ({time.time()-t0:.0f}s)", flush=True); del L; continue
+    res[f"s_{v}"] = (l[:, 1::2] - l[:, 2::2]) / dx[None]; res[f"lnl_{v}"] = l[:, 0]
     print(f"{v}: done ({time.time()-t0:.0f}s); summed score {res[f's_{v}'].sum(0).round(1)}", flush=True); del L; torch.cuda.empty_cache() if dev.startswith("cuda") else None
 os.makedirs(os.path.dirname(a.out), exist_ok=True); np.savez(a.out, **res); print("saved", a.out, f"{time.time()-t0:.0f}s")
